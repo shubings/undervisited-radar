@@ -11,8 +11,10 @@ pass 100,000 visits within 30 days.
 ## Model
 
 Each eligible game is scored by a small logistic model fitted on the kit's 12
-public practice snapshots (2,326 eligible games, 69 breakouts). The features
-separate the trajectory archetypes the simulation mixes together:
+public practice snapshots (2,326 eligible games), trained on soft labels from
+each game's realized 30-day gain relative to the visits it still needed, so a
+near miss carries partial credit instead of the same 0 as a flat game. The
+features separate the trajectory archetypes the simulation mixes together:
 
 - **Confirmed growth**: a Theil–Sen log-slope over the 14 days, confirmed by
   the recent slope (`min` of the two), with a penalty when they diverge — a
@@ -23,10 +25,14 @@ separate the trajectory archetypes the simulation mixes together:
   spike-robust fitted level (Theil–Sen line evaluated at the snapshot).
 - **Level vs. need**: the fitted daily level against the daily average still
   needed to reach 100,000 in 30 days, plus a mechanistic projection that lets
-  growth persist for a staying-power duration and then plateau, compared with
-  the visits still needed.
+  growth persist for a staying-power duration and then plateau. Margin terms
+  compare the confirmed slope with the slope the level would need, level is
+  crossed with slope, and a sustained-acceleration term (last 3 days against
+  the 4 before them) rewards level shifts that hold rather than one-day
+  spikes.
 - **Staying power**: the favorites rate (shrunk toward a prior so tiny games
-  do not look extreme) and log session length, interacted with growth.
+  do not look extreme) and log session length, interacted with growth and
+  gated by projection reach.
 - **Week drift**: the median log-slope of established non-spike games. It
   identifies the week type (none / quiet / normal / viral) and scales growth.
 
@@ -47,9 +53,11 @@ and of passing the 0.2 / 0.4 / 0.6 bars for every length 0–10. Quiet weeks get
 short lists, viral weeks get ten picks, and a week that most likely has no
 breakouts gets an empty list.
 
-Leave-one-snapshot-out validation on the 12 practice snapshots: every week
-with breakouts passes the 0.6 bar except one quiet week, and all three
-no-breakout weeks are answered empty.
+Leave-one-snapshot-out validation on the 12 practice snapshots: 65 of 69
+hidden-style points (every week with breakouts passes the 0.6 bar except two
+that pass 0.4, and all three no-breakout weeks are answered empty), up from
+61 for the previous binary-label model, whose one failing quiet week is now
+passed.
 
 ## Run it
 

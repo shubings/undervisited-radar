@@ -14,6 +14,11 @@
 # expectation of the score over list lengths 0..10 -- an empty list when the
 # week most likely has no breakouts, a short list in quiet weeks, ten picks in
 # viral weeks. Pure standard library, deterministic: ties break by game id.
+#
+# v2: soft-label training on realized gain ratios (near misses carry partial
+# credit), plus margin, sustained-acceleration, and level-interaction
+# features. Leave-one-snapshot-out improves 61 -> 65 of 69 hidden-style
+# points and fixes v1's failing quiet week.
 import json
 import math
 import os
@@ -21,7 +26,8 @@ import sys
 from statistics import median
 
 # Logistic model fitted on the 12 practice snapshots plus the brief's example
-# (2,326 eligible games, 69 breakouts; L2 lambda 0.5, features standardized).
+# (2,326 eligible games; soft labels sigmoid(log((gain+500)/need)/0.35) from
+# the practice outcomes, the example binary; L2 lambda 0.5, standardized).
 # Feature order: cover_fit, slope_conf10, slope_div10, logjump_sat, jump_excess,
 # logspike_recent, post_peak, maxshare, favr_s20, sess_l, logdsr, loglvl,
 # drift10, logproj, cover_gap, conf_x_stay, new2_x_stay, new2_x_lvl,
@@ -29,29 +35,35 @@ from statistics import median
 # new2, launch, logproj_x_new2, new2_highlvl, launch_x_cover, conf_x_driftpos,
 # conf_x_logdsr, stay_x_driftpos, flat_x_cover, r2, upfrac, vol, accel10,
 # hist_ratio, recent_share, days_since_peak, launch_ratio, new2_x_driftpos,
-# new2_x_drift10, conf_x_hist.
+# new2_x_drift10, conf_x_hist, accel_lvl, margin_slope10, proj15, stay_gate,
+# proj_x_stay, stay_x_slopepos, visits_frac, conf_x_visitsfrac, lvl3_x_conf,
+# dsr_mid_x_conf, favr_s2_20.
 MU = [-3.40622, -0.10712, 0.383131, 0.154222, 0.05093, 0.362803, 0.776159,
       0.300551, 1.042427, 2.557591, 3.572307, 4.639556, -0.003781, -3.42573,
       0.060613, -0.087094, 0.048851, 0.323245, 0.117204, -0.014537, 0.106618,
       0.032279, 0.065946, 0.05632, 0.136285, -0.125148, 0.001018, -0.308083,
       0.03977, -0.431019, 0.256324, -1.981579, 0.365985, 0.46602, 0.286931,
       0.012415, 1.007213, 0.245487, 5.077386, 0.175769, 0.014631, -0.000722,
-      -0.139506]
+      -0.139506, 0.015305, -2.341917, -3.004543, 0.066776, -2.924265,
+      0.146824, 0.246043, -0.053776, 0.235374, -0.021962, 0.917223]
 SD = [1.517369, 0.692356, 0.74221, 0.519109, 0.228553, 0.707861, 0.223349,
       0.175393, 0.512859, 0.557282, 1.581564, 1.489395, 0.181941, 1.751774,
       0.362722, 0.62207, 0.207945, 1.343805, 0.311588, 0.255092, 0.295014,
       0.130366, 0.68177, 0.230538, 0.343091, 0.574439, 0.020438, 0.869223,
       0.417456, 2.568227, 0.415361, 2.308844, 0.335805, 0.146333, 0.231236,
       1.541046, 1.070594, 0.304576, 4.608026, 0.814664, 0.118946, 0.041044,
-      0.557011]
-WTS = [1.28654, 0.198094, -0.603177, 0.760537, 0.17889, -1.295802, 0.059887,
-       0.74318, 0.289203, 0.612238, -0.346084, 1.319666, 0.531355, 0.851326,
-       -1.184807, 0.39274, 0.183802, -0.313933, 0.212053, -0.159139, 0.002707,
-       0.570152, -0.792373, -0.244284, -0.900692, 0.154926, -0.516068,
-       -1.16577, -0.769089, 0.467184, -0.105682, -2.150509, -0.167939,
-       0.298427, 0.109686, 0.274751, 0.036663, -0.058827, 0.122175, 0.202771,
-       -0.134346, 0.506483, 0.215706]
-B0 = -7.491506
+      0.557011, 0.477591, 0.820713, 1.134129, 0.288785, 1.817513, 0.321148,
+      0.255154, 0.282448, 0.947984, 0.502816, 0.443936]
+WTS = [0.746492, -0.115788, -0.247572, 0.3428, 0.062322, -0.808595, 0.070461,
+       0.351916, 0.356189, 0.435207, -0.235347, 0.741719, -0.0704, 0.628907,
+       -0.728302, 0.282285, 0.121617, -0.109017, -0.029156, -0.013143,
+       0.080654, 0.542454, -1.013329, -0.118527, -0.43089, 0.14417, -0.13845,
+       -0.612425, -0.320099, 0.100339, 0.080631, -0.789873, -0.27551,
+       0.133433, 0.001863, 0.020637, -0.556315, -0.101515, -0.035736,
+       0.091471, 0.004146, 0.130142, 0.027902, 0.291051, 0.082685, 0.106034,
+       0.027924, -0.054072, 0.026874, 0.211336, 0.314238, 0.439045, 0.087041,
+       -0.227486]
+B0 = -6.132605
 
 # Week types: (name, drift center, drift sd, prior, expected breakouts).
 TYPES = [("none", -0.0217, 0.0020, 2 / 17, 0.0),
@@ -110,6 +122,31 @@ def ts_slope(ys):
     return med(sl)
 
 
+def clip(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def proj_sum(g, dur):
+    # 30-day sum of exp(g * min(t, dur)): growth at rate g for `dur` days,
+    # then a plateau at the reached level.
+    return sum(math.exp(g * min(t, dur)) for t in range(1, 31))
+
+
+def g_required(lvl, need, dur):
+    # The constant growth rate at which `lvl` growing for `dur` days then
+    # plateauing exactly accumulates `need` visits in 30 days (bisection).
+    if lvl <= 0:
+        return 0.6
+    lo, hi = -0.2, 0.6
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        if lvl * proj_sum(mid, dur) < need:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
 def drift_of(games):
     # Platform drift: median log-slope of established, non-spike games.
     cand = []
@@ -129,7 +166,7 @@ def drift_of(games):
 
 
 def game_vec(g, drift):
-    """Feature vector (44 numbers, order as in the header) plus (new2, n)."""
+    """Feature vector (54 numbers, order as in the header) plus (new2, n)."""
     d = active(g)
     n = len(d)
     visits = fnum(g.get("visits"))
@@ -225,6 +262,24 @@ def game_vec(g, drift):
     loglvl = math.log(lvl_fit + 1.0)
     loglvl3 = math.log(lvl3 + 1.0)
     logdsr = math.log(dsr)
+    # v2 features: sustained level acceleration (last 3 days against the 4
+    # before them, so a one-day spike does not count), mechanistic margins
+    # (confirmed slope against the slope the level and staying-power duration
+    # would need; a fixed 15-day projection), staying power gated by how
+    # close the projection already is, and level/need interactions.
+    prev4 = d[-7:-3] if n >= 7 else (d[:-3] if n > 3 else last3)
+    mean_prev4 = sum(prev4) / len(prev4) if prev4 else mean3
+    accel_lvl = clip(math.log((mean3 + 1.0) / (mean_prev4 + 1.0)), -1.5, 1.5)
+    shrink_p2 = n / (n + 5.0 - 3.0 * drift_pos)
+    dur2 = (7.0 + 16.0 * min(1.6, stay) / 1.6) * (0.55 + 0.45 * min(14, n) / 14.0)
+    lvl_p2 = lvl_fit if n >= 7 else math.sqrt(max(1.0, lvl_fit) * max(1.0, lvl3))
+    margin_slope10 = clip((slope_conf * shrink_p2
+                           - g_required(max(1.0, lvl_p2), need, dur2)) * 10, -3, 3)
+    proj15 = clip(math.log((max(1.0, lvl_fit)
+                            * proj_sum(slope_conf * shrink_p2, 15.0) + 1.0) / need), -4, 2)
+    stay_gate = stay * clip(logproj + 1.2, 0, 2)
+    conf10 = slope_conf * 10
+    visits_frac = visits / 25000.0
     vec = [
         cover_fit,
         slope_conf * 10, slope_div * 10,
@@ -248,6 +303,12 @@ def game_vec(g, drift):
         days_since_peak, launch_ratio,
         new2 * drift_pos, new2 * drift * 10,
         slope_conf * 10 * hist_ratio,
+        accel_lvl, margin_slope10, proj15, stay_gate,
+        logproj * stay, stay * max(0.0, conf10),
+        visits_frac, conf10 * visits_frac,
+        (loglvl3 - 6.0) * conf10,
+        (1.0 if 10 <= dsr <= 60 else 0.0) * conf10,
+        (fav + 30.0) / (visits + 1000.0) * 20,
     ]
     return vec, new2, n
 
